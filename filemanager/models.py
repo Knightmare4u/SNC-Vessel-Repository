@@ -40,9 +40,34 @@ class UserProfile(models.Model):
             'different Microsoft account link to this user.'
         ),
     )
+    supervisor = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='subordinates',
+        help_text=(
+            'Told when this user is late to sign a document, then their own '
+            'supervisor, and so on. Leave empty to tell no one, e.g. for vessel '
+            'accounts.'
+        ),
+    )
 
     def __str__(self):
         return f"{self.user.username} - {self.vessel_name}"
+
+    @staticmethod
+    def supervisors_of(user):
+        """The user's supervisor, that person's own supervisor, and so on to the
+        top. Takes the user, as some have no profile yet."""
+        chain = []
+        profile = UserProfile.objects.filter(user=user).first()
+        # The last check only matters if supervisors were set in a loop outside the
+        # admin, which refuses it
+        while profile and profile.supervisor and profile.supervisor not in chain:
+            chain.append(profile.supervisor)
+            profile = UserProfile.objects.filter(user=profile.supervisor).first()
+        return chain
 
 
 class FileActivity(models.Model):
@@ -253,6 +278,16 @@ class SigningRequest(models.Model):
         return self.file.name
 
 
+class SignerQuerySet(models.QuerySet):
+    def pending_since(self, time):
+        """Those whose turn began at time or earlier and who have not signed yet."""
+        return self.filter(
+            status=Signer.Status.PENDING,
+            signing_request__status=SigningRequest.Status.IN_PROGRESS,
+            activated_at__lte=time,
+        ).select_related('user', 'signing_request__created_by')
+
+
 class Signer(models.Model):
     class Status(models.TextChoices):
         WAITING = 'waiting', 'Waiting'
@@ -271,10 +306,14 @@ class Signer(models.Model):
     )
     signing_order = models.PositiveSmallIntegerField()
     status = models.CharField(max_length=10, choices=Status, default=Status.WAITING)
+    # When it became their turn, or when an admin put them in someone's place
+    activated_at = models.DateTimeField(null=True, blank=True)
     signature_image = models.ImageField(upload_to='signing/signatures/', blank=True)
     signed_at = models.DateTimeField(null=True, blank=True)
     # Typed when signing; printed in their own comment box, or in the shared one
     comment = models.TextField(blank=True)
+
+    objects = SignerQuerySet.as_manager()
 
     class Meta:
         ordering = ['signing_order']
@@ -291,6 +330,35 @@ class Signer(models.Model):
 
     def __str__(self):
         return f"{self.signing_order}. {self.user}"
+
+    def waiting_days(self, now):
+        """Whole days since it became their turn."""
+        return (now - self.activated_at).days
+
+
+class SigningEscalation(models.Model):
+    """A supervisor to tell that a signer is late, created when it is due. Not just
+    history: it decides who is told next, and lets those told open the request."""
+
+    signer = models.ForeignKey(
+        Signer, on_delete=models.CASCADE, related_name='escalations'
+    )
+    # 1 for the signer's supervisor, 2 for the next one up, and so on
+    level = models.PositiveSmallIntegerField()
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    # Empty until the email is sent; the daily job tries again until then
+    sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['level']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['signer', 'level'], name='unique_signer_escalation_level'
+            ),
+        ]
 
 
 class SigningField(models.Model):

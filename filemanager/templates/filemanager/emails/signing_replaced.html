@@ -1,0 +1,17 @@
+{% extends 'filemanager/emails/base.html' %}
+
+{% block title %}You no longer need to sign: {{ filename }}{% endblock %}
+
+{% block content %}
+<h1 style="margin: 0 0 8px; font-size: 22px;">You no longer need to sign</h1>
+<p style="margin: 0 0 12px; color: #6b7787;">Hello {{ recipient_name }},</p>
+<p style="margin: 0 0 20px; color: #6b7787;">This document no longer needs your signature. Someone else will sign it instead.</p>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+    <tr>
+        <td style="border: 1px solid #dfe4ea; border-radius: 9px; padding: 14px 16px; word-break: break-all;">
+            📕 <b>{{ filename }}</b>
+        </td>
+    </tr>
+</table>
+{% endblock %}

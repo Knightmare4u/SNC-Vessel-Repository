@@ -2,7 +2,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from ..admin import FolderPermissionForm
+from ..admin import FolderPermissionForm, UserProfileForm
 from ..models import FolderPermission, UserProfile
 from .base import StorageTestCase, no_static_manifest
 
@@ -51,6 +51,36 @@ class UserAdminTests(StorageTestCase):
         user = self.make_user('u1')
         self.run_action('reset_password_required', user)
         self.assertFalse(UserProfile.objects.get(user=user).password_changed)
+
+
+class UserProfileFormTests(StorageTestCase):
+    def setUp(self):
+        super().setUp()
+        self.staff = self.make_user('staff')
+        self.manager = self.make_user('manager')
+
+    def form(self, user, supervisor):
+        data = {'user': user.pk, 'supervisor': supervisor.pk}
+        return UserProfileForm(data, instance=user.userprofile)
+
+    def test_someone_else_is_accepted_as_supervisor(self):
+        form = self.form(self.staff, self.manager)
+
+        self.assertTrue(form.is_valid(), form.errors)
+
+    def test_user_is_rejected_as_their_own_supervisor(self):
+        form = self.form(self.staff, self.staff)
+
+        self.assertIn('supervisor', form.errors)
+
+    def test_someone_further_down_is_rejected_as_supervisor(self):
+        director = self.make_user('director')
+        UserProfile.objects.filter(user=self.staff).update(supervisor=self.manager)
+        UserProfile.objects.filter(user=self.manager).update(supervisor=director)
+
+        form = self.form(director, self.staff)
+
+        self.assertIn('supervisor', form.errors)
 
 
 class FolderPermissionFormTests(StorageTestCase):

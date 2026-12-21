@@ -8,6 +8,7 @@ from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.template.response import TemplateResponse
+from django.utils import timezone
 
 from .models import (
     File,
@@ -16,12 +17,19 @@ from .models import (
     FolderPermission,
     Signer,
     SigningActivity,
+    SigningEscalation,
     SigningRequest,
     UserProfile,
 )
 from .services import filesystem
 from .services import signing as signing_service
-from .utils import format_file_size, get_storage_path, is_in_archive, normalize_path
+from .utils import (
+    display_name,
+    format_file_size,
+    get_storage_path,
+    is_in_archive,
+    normalize_path,
+)
 
 
 def get_folder_choices():
@@ -87,8 +95,27 @@ class FolderPermissionInline(admin.TabularInline):
     verbose_name_plural = "Folder Access Permissions"
 
 
+class UserProfileForm(forms.ModelForm):
+    class Meta:
+        model = UserProfile
+        fields = '__all__'
+
+    def clean_supervisor(self):
+        supervisor = self.cleaned_data['supervisor']
+        if supervisor:
+            above = [supervisor, *UserProfile.supervisors_of(supervisor)]
+            if self.instance.user_id in [user.pk for user in above]:
+                raise ValidationError(
+                    'A user cannot be their own supervisor, directly or through '
+                    'other people.'
+                )
+        return supervisor
+
+
 class UserProfileInline(admin.StackedInline):
     model = UserProfile
+    form = UserProfileForm
+    fk_name = 'user'  # supervisor points at User as well
     can_delete = False
     verbose_name_plural = 'User Profile'
 
@@ -339,11 +366,25 @@ class SignerInline(admin.TabularInline):
     form = SignerAdminForm
     extra = 0
     can_delete = False
-    fields = ['signing_order', 'user', 'status', 'signed_at']
-    readonly_fields = ['signing_order', 'status', 'signed_at']
+    fields = ['signing_order', 'user', 'status', 'signed_at', 'comment', 'escalated_to']
+    readonly_fields = [
+        'signing_order',
+        'status',
+        'signed_at',
+        'comment',
+        'escalated_to',
+    ]
 
     def has_add_permission(self, request, obj=None):
         return False
+
+    @admin.display(description='Escalated to')
+    def escalated_to(self, obj):
+        told = [
+            f'{display_name(e.recipient)} ({timezone.localtime(e.sent_at):%Y-%m-%d})'
+            for e in obj.escalations.exclude(sent_at=None).select_related('recipient')
+        ]
+        return ', '.join(told) or '-'
 
 
 class SigningActivityInline(admin.TabularInline):
@@ -384,6 +425,14 @@ class SigningRequestAdmin(admin.ModelAdmin):
     def path(self, obj):
         return posixpath.join(filesystem.get_path(obj.file.folder), obj.file.name)
 
+    def save_formset(self, request, form, formset, change):
+        super().save_formset(request, form, formset, change)
+        if formset.model is Signer:
+            for signer_form in formset.forms:
+                if 'user' in signer_form.changed_data:
+                    replaced_signer = User.objects.get(pk=signer_form.initial['user'])
+                    signing_service.restart_turn(signer_form.instance, replaced_signer)
+
     @admin.action(
         description='Reset signing (restore the original file and delete the request)',
         permissions=['delete'],
@@ -421,6 +470,57 @@ class SigningRequestAdmin(admin.ModelAdmin):
             self.message_user(request, f'Reset {reset} signing request(s).')
 
 
+class EscalationSentFilter(admin.SimpleListFilter):
+    title = 'sent'
+    parameter_name = 'sent'
+
+    def lookups(self, request, model_admin):
+        return [('no', 'Not sent'), ('yes', 'Sent')]
+
+    def queryset(self, request, queryset):
+        if self.value() == 'no':
+            # Once the signer has signed, there is nothing left to send
+            return queryset.filter(sent_at=None, signer__status=Signer.Status.PENDING)
+        if self.value() == 'yes':
+            return queryset.exclude(sent_at=None)
+        return queryset
+
+
+class SigningEscalationAdmin(admin.ModelAdmin):
+    """View-only list: the daily job writes these, and deleting one would have a
+    supervisor told again. Not a ReadOnlyAdmin, whose ban on deleting would also
+    stop a signing request that has some from being deleted."""
+
+    actions = None
+    list_display = [
+        'document',
+        'late_signer',
+        'level',
+        'recipient',
+        'created_at',
+        'sent_at',
+    ]
+    list_display_links = None
+    list_select_related = ['signer__user', 'signer__signing_request__file', 'recipient']
+    list_filter = [EscalationSentFilter]
+    search_fields = ['signer__signing_request__file__name', 'signer__user__username']
+    ordering = ['-created_at']
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description='Document')
+    def document(self, obj):
+        return obj.signer.signing_request.filename
+
+    @admin.display(description='Late signer')
+    def late_signer(self, obj):
+        return display_name(obj.signer.user)
+
+
 admin.site.unregister(User)
 admin.site.register(User, CustomUserAdmin)
 admin.site.register(FolderPermission, FolderPermissionAdmin)
@@ -428,6 +528,7 @@ admin.site.register(FileActivity, FileActivityAdmin)
 admin.site.register(Folder, FolderAdmin)
 admin.site.register(File, FileAdmin)
 admin.site.register(SigningRequest, SigningRequestAdmin)
+admin.site.register(SigningEscalation, SigningEscalationAdmin)
 
 # Custom admin site header
 admin.site.site_header = "SNSeaFile Administration"

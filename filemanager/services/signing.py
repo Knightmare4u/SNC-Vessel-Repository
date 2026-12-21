@@ -27,9 +27,11 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
-from reportlab.platypus import Image as PdfImage
 from reportlab.platypus import (
     Frame,
+)
+from reportlab.platypus import Image as PdfImage
+from reportlab.platypus import (
     KeepInFrame,
     Paragraph,
     SimpleDocTemplate,
@@ -45,6 +47,7 @@ from ..models import (
     SigningActivity,
     SigningField,
     SigningRequest,
+    UserProfile,
     UserSignature,
 )
 from ..utils import (
@@ -65,6 +68,9 @@ REQUEST_SIGNATURES = 'filemanager.request_signatures'
 # A signer is reminded once their turn has waited this long; the reminder job
 # runs daily, so they then get one reminder a day until they sign
 REMINDER_AFTER = timedelta(days=1)
+# How long a signer's turn waits before their supervisor is told, and then before
+# each next supervisor up is
+ESCALATE_AFTER = timedelta(days=3)
 
 # Font for the text added to signed PDFs: names, dates and comments. It is embedded
 # (only the characters used), so every viewer shows the text, the site's pdf.js
@@ -107,12 +113,19 @@ def _sha256(data):
 
 
 def visible_requests(user):
-    """Requests the user created, signs or is notified of. Drafts only show to
-    their creator until they are sent."""
+    """Requests the user created, signs, is notified of or was told is late.
+    Drafts only show to their creator until they are sent."""
     return SigningRequest.objects.filter(
         Q(created_by=user)
         | (
-            (Q(signers__user=user) | Q(notify_users=user))
+            (
+                Q(signers__user=user)
+                | Q(notify_users=user)
+                | Q(
+                    signers__escalations__recipient=user,
+                    signers__escalations__sent_at__isnull=False,
+                )
+            )
             & ~Q(status=SigningRequest.Status.DRAFT)
         )
     ).distinct()
@@ -328,11 +341,13 @@ def send(signing_request, actor):
             'Delete the draft and start again.'
         )
 
+    now = timezone.now()
     first_signer = signing_request.signers.select_related('user').first()
     first_signer.status = Signer.Status.PENDING
-    first_signer.save(update_fields=['status'])
+    first_signer.activated_at = now
+    first_signer.save(update_fields=['status', 'activated_at'])
     signing_request.status = SigningRequest.Status.IN_PROGRESS
-    signing_request.sent_at = timezone.now()
+    signing_request.sent_at = now
     signing_request.save(update_fields=['status', 'sent_at'])
     SigningActivity.objects.create(
         signing_request=signing_request, actor=actor, action=SigningActivity.Action.SENT
@@ -502,7 +517,8 @@ def sign(*, signing_request, actor, signature_png, save_as_default=False, commen
         )
         if next_signer:
             next_signer.status = Signer.Status.PENDING
-            next_signer.save(update_fields=['status'])
+            next_signer.activated_at = signer.signed_at
+            next_signer.save(update_fields=['status', 'activated_at'])
             transaction.on_commit(
                 lambda: notifications.notify_signing_turn(next_signer)
             )
@@ -517,37 +533,78 @@ def sign(*, signing_request, actor, signature_png, save_as_default=False, commen
     return signing_request
 
 
-def signers_to_remind(now=None):
+def restart_turn(signer, replaced_signer):
+    """Start the wait over for someone an admin put in the place of
+    replaced_signer, a user: they have not kept anyone waiting yet, and the
+    escalations were about replaced_signer. Both are told, if it was their turn."""
+    if signer.status != Signer.Status.PENDING:
+        return
+    signer.escalations.all().delete()
+    signer.activated_at = timezone.now()
+    signer.save(update_fields=['activated_at'])
+    transaction.on_commit(lambda: notifications.notify_signing_turn(signer))
+    transaction.on_commit(
+        lambda: notifications.notify_signer_replaced(
+            signer.signing_request, replaced_signer
+        )
+    )
+
+
+def signers_to_remind(now):
     """Signers whose turn has waited at least REMINDER_AFTER. Deactivated accounts
     are skipped: they cannot sign, so an admin has to replace them."""
-    now = now or timezone.now()
-    pending = Signer.objects.filter(
-        status=Signer.Status.PENDING,
-        signing_request__status=SigningRequest.Status.IN_PROGRESS,
-        user__is_active=True,
-    ).select_related('user', 'signing_request__created_by')
-
-    # One pending signer per request (they sign in turn), and this runs once a
-    # day, so a query per signer below is fine
-    to_remind = []
-    for signer in pending:
-        signer.turn_started = _turn_started(signer)
-        if now - signer.turn_started >= REMINDER_AFTER:
-            to_remind.append(signer)
-    return to_remind
-
-
-def _turn_started(signer):
-    """When it became this signer's turn: when the person before them signed,
-    or for the first signer, when the request was sent."""
-    previous = (
-        signer.signing_request.signers.filter(signing_order__lt=signer.signing_order)
-        .order_by('-signing_order')
-        .first()
+    return Signer.objects.pending_since(now - REMINDER_AFTER).filter(
+        user__is_active=True
     )
-    if previous is None:
-        return signer.signing_request.sent_at
-    return previous.signed_at
+
+
+def _escalations_to_send(now):
+    """The escalation to send for each late signer whose next supervisor up has to be
+    told: level 1 is their supervisor, level 2 the one above, and so on, with
+    ESCALATE_AFTER between levels. A supervisor who left or has no email is not
+    told, but the one above still waits their turn. No one is told about signers
+    without a supervisor, such as vessel accounts. Deactivated signers count too:
+    the document is stuck until they are replaced."""
+    to_send = []
+    # One waiting signer per request (they sign in turn), and this runs once a
+    # day, so a few queries per signer are fine
+    for signer in Signer.objects.pending_since(now - ESCALATE_AFTER):
+        last = signer.escalations.exclude(sent_at=None).last()
+        if last:
+            last_level = last.level
+            # An hour less, as the daily job does not start at the same second
+            # each day
+            since = last.sent_at - timedelta(hours=1)
+        else:
+            last_level, since = 0, signer.activated_at
+
+        supervisors = UserProfile.supervisors_of(signer.user)
+        for level, user in enumerate(supervisors, start=1):
+            if level > last_level and user.is_active and user.email:
+                if now - since >= ESCALATE_AFTER * (level - last_level):
+                    # Already there if the email failed last time
+                    escalation, _ = signer.escalations.update_or_create(
+                        level=level, defaults={'recipient': user}
+                    )
+                    to_send.append(escalation)
+                break
+    return to_send
+
+
+def send_escalations(now):
+    """Tell the next supervisor up about every signer who is late at now. Returns
+    how many were told."""
+    sent = 0
+    for escalation in _escalations_to_send(now):
+        signer = escalation.signer
+        # Left unsent if the email fails, so the next run tries again
+        if notifications.notify_signing_escalation(
+            signer, escalation.recipient, waiting_days=signer.waiting_days(now)
+        ):
+            escalation.sent_at = now
+            escalation.save(update_fields=['sent_at'])
+            sent += 1
+    return sent
 
 
 def _complete(signing_request, actor, pdf):

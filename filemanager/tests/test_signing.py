@@ -5,10 +5,11 @@ import os
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from django.contrib.auth.models import Permission
+from django.contrib.auth.models import Permission, User
 from django.core import mail
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.mail import EmailMultiAlternatives
 from django.core.management import call_command
 from django.test import override_settings
 from django.urls import reverse
@@ -16,7 +17,14 @@ from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
 
 from .. import emails
-from ..models import FileActivity, Signer, SigningRequest, UserSignature
+from ..models import (
+    FileActivity,
+    Signer,
+    SigningEscalation,
+    SigningRequest,
+    UserProfile,
+    UserSignature,
+)
 from ..services import filesystem, notifications
 from ..services import signing as signing_service
 from ..utils import display_name
@@ -66,9 +74,7 @@ class SigningTests(StorageTestCase):
         override.enable()
         self.addCleanup(override.disable)
         # Send in the test's thread so mail.outbox is filled before asserting
-        patcher = mock.patch.object(
-            emails, '_deliver_in_background', emails._deliver
-        )
+        patcher = mock.patch.object(emails, '_deliver_in_background', emails._deliver)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.original = make_pdf()
@@ -217,9 +223,7 @@ class SigningTests(StorageTestCase):
         self.assertRedirects(self.sign_as(self.signer1, signing_request), detail_url)
         self.sign_as(self.signer2, signing_request)
         self.assertRedirects(self.sign_as(self.signer2, signing_request), detail_url)
-        self.assertEqual(
-            signing_request.activities.filter(action='signed').count(), 2
-        )
+        self.assertEqual(signing_request.activities.filter(action='signed').count(), 2)
 
     def test_outsider_cannot_view(self):
         self.create_request(notify=[self.watcher])
@@ -516,9 +520,7 @@ class SigningTests(StorageTestCase):
 
         self.assertFalse(SigningRequest.objects.exists())
         self.assertEqual(self.read('A/doc.pdf'), self.original)
-        self.assertEqual(
-            filesystem.resolve_file('A/doc.pdf').size, len(self.original)
-        )
+        self.assertEqual(filesystem.resolve_file('A/doc.pdf').size, len(self.original))
 
     def test_reset_leaves_file_changed_after_signing(self):
         self.create_request(signers=[self.signer1])
@@ -635,7 +637,9 @@ class SigningTests(StorageTestCase):
             signing_request, [self.signature_box(signing_request.signers.get())]
         )
 
-        self.assertContains(response, 'The file has changed since this draft was saved.')
+        self.assertContains(
+            response, 'The file has changed since this draft was saved.'
+        )
         signing_request.refresh_from_db()
         self.assertEqual(signing_request.status, SigningRequest.Status.DRAFT)
 
@@ -800,7 +804,9 @@ class SigningTests(StorageTestCase):
         self.create_request()
         signing_request = SigningRequest.objects.get()
 
-        with self.assertRaisesMessage(ValidationError, 'There is no comment box for you'):
+        with self.assertRaisesMessage(
+            ValidationError, 'There is no comment box for you'
+        ):
             self.sign_directly(self.signer1, signing_request, 'Hello')
         self.assertEqual(
             self.signer_status(signing_request, self.signer1), Signer.Status.PENDING
@@ -883,11 +889,9 @@ class SigningTests(StorageTestCase):
         call_command('send_signing_reminders', stdout=io.StringIO())
 
     def age_turn(self, signing_request, **delta):
-        # Move the turn's start back in time: the send and any signature so far
-        when = datetime.now(timezone.utc) - timedelta(**delta)
-        SigningRequest.objects.filter(pk=signing_request.pk).update(sent_at=when)
-        signing_request.signers.filter(status=Signer.Status.SIGNED).update(
-            signed_at=when
+        # Move the start of the current turn back in time
+        signing_request.signers.filter(status=Signer.Status.PENDING).update(
+            activated_at=datetime.now(timezone.utc) - timedelta(**delta)
         )
 
     def test_reminder_goes_to_the_pending_signer_after_a_day(self):
@@ -905,20 +909,15 @@ class SigningTests(StorageTestCase):
     def test_later_signers_wait_from_the_previous_signature(self):
         self.create_request()
         signing_request = SigningRequest.objects.get()
+        # signer1 took days, but only just signed: signer2's turn just began
+        self.age_turn(signing_request, days=5)
         self.sign_as(self.signer1, signing_request)
-        now = datetime.now(timezone.utc)
-        # Sent days ago, but signer1 only just signed: signer2's turn just began
-        SigningRequest.objects.filter(pk=signing_request.pk).update(
-            sent_at=now - timedelta(days=5)
-        )
         mail.outbox = []
 
         self.remind()
         self.assertEqual(mail.outbox, [])
 
-        signing_request.signers.filter(user=self.signer1).update(
-            signed_at=now - timedelta(days=1, minutes=1)
-        )
+        self.age_turn(signing_request, days=1, minutes=1)
         self.remind()
         self.assertEqual([m.to for m in mail.outbox], [['signer2@x.com']])
 
@@ -936,4 +935,399 @@ class SigningTests(StorageTestCase):
         self.signer1.is_active = False
         self.signer1.save()
         self.remind()
+        self.assertEqual(mail.outbox, [])
+
+    # ---- Escalation --------------------------------------------------------
+
+    # When the late signer's turn began; the tests pass in the time from there
+    SENT = datetime(2026, 1, 5, 8, tzinfo=timezone.utc)
+
+    def make_late_request(self):
+        """A request that has waited for signer1 since SENT."""
+        self.create_request()
+        mail.outbox = []
+        signing_request = SigningRequest.objects.get()
+        signing_request.signers.filter(user=self.signer1).update(activated_at=self.SENT)
+        return signing_request
+
+    def make_supervisor(self, username, subordinate):
+        user = self.make_user(username)
+        user.email = f'{username}@x.com'
+        user.save()
+        UserProfile.objects.filter(user=subordinate).update(supervisor=user)
+        return user
+
+    def escalate(self, **after_sent):
+        """Send the escalations due this long after SENT and return who got one."""
+        mail.outbox = []
+        signing_service.send_escalations(self.SENT + timedelta(**after_sent))
+        return [m.to for m in mail.outbox]
+
+    def escalate_without_mail_server(self, **after_sent):
+        with (
+            mock.patch.object(EmailMultiAlternatives, 'send', side_effect=OSError),
+            self.assertLogs('filemanager.emails', 'ERROR'),
+        ):
+            self.escalate(**after_sent)
+
+    # When a supervisor is told
+
+    def test_supervisor_is_not_told_just_before_three_days(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+
+        recipients = self.escalate(days=3, seconds=-1)
+
+        self.assertEqual(recipients, [])
+
+    def test_supervisor_is_told_at_exactly_three_days(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+
+        recipients = self.escalate(days=3)
+
+        self.assertEqual(recipients, [['boss@x.com']])
+
+    def test_supervisor_is_not_told_again_by_a_second_run(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+        self.escalate(days=3)
+
+        recipients = self.escalate(days=3)
+
+        self.assertEqual(recipients, [])
+
+    def test_very_late_signer_is_escalated_one_level_at_a_time(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        self.make_late_request()
+
+        recipients = self.escalate(days=30)
+
+        self.assertEqual(recipients, [['boss@x.com']])
+
+    def test_next_level_is_not_told_before_three_more_days(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        self.make_late_request()
+        self.escalate(days=3)
+
+        recipients = self.escalate(days=5)
+
+        self.assertEqual(recipients, [])
+
+    def test_next_level_is_told_after_three_more_days(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        self.make_late_request()
+        self.escalate(days=3)
+
+        recipients = self.escalate(days=6)
+
+        self.assertEqual(recipients, [['director@x.com']])
+
+    def test_no_one_is_told_after_the_top_supervisor(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+        self.escalate(days=3)
+
+        recipients = self.escalate(days=6)
+
+        self.assertEqual(recipients, [])
+
+    def test_sent_escalations_are_recorded_with_level_and_time(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        director = self.make_supervisor('director', boss)
+        self.make_late_request()
+        self.escalate(days=3)
+
+        self.escalate(days=6)
+
+        records = SigningEscalation.objects.values_list('level', 'recipient', 'sent_at')
+        self.assertEqual(
+            list(records),
+            [
+                (1, boss.pk, self.SENT + timedelta(days=3)),
+                (2, director.pk, self.SENT + timedelta(days=6)),
+            ],
+        )
+
+    def test_daily_job_sends_reminders_and_escalations(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+
+        self.remind()
+
+        self.assertEqual(
+            [m.to for m in mail.outbox], [['signer1@x.com'], ['boss@x.com']]
+        )
+
+    # Who is told
+
+    def test_signer_who_has_signed_is_not_escalated(self):
+        self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.sign_as(self.signer1, signing_request)
+
+        recipients = self.escalate(days=3)
+
+        self.assertEqual(recipients, [])
+
+    def test_next_signers_wait_starts_from_the_previous_signature(self):
+        signing_request = self.make_late_request()
+
+        self.sign_as(self.signer1, signing_request)
+
+        first, second = signing_request.signers.all()
+        self.assertEqual(second.activated_at, first.signed_at)
+
+    def test_signer_without_a_supervisor_is_not_escalated(self):
+        # e.g. a vessel account; the sender's supervisor is not told either
+        self.make_supervisor('boss', self.sender)
+        self.make_late_request()
+
+        recipients = self.escalate(days=30)
+
+        self.assertEqual(recipients, [])
+
+    def test_no_one_is_told_at_three_days_if_the_supervisor_left(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        User.objects.filter(pk=boss.pk).update(is_active=False)
+        self.make_late_request()
+
+        recipients = self.escalate(days=3)
+
+        self.assertEqual(recipients, [])
+
+    def test_next_level_is_told_at_six_days_if_the_supervisor_left(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        User.objects.filter(pk=boss.pk).update(is_active=False)
+        self.make_late_request()
+
+        recipients = self.escalate(days=6)
+
+        self.assertEqual(recipients, [['director@x.com']])
+
+    def test_no_one_is_told_at_three_days_if_the_supervisor_has_no_email(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        User.objects.filter(pk=boss.pk).update(email='')
+        self.make_late_request()
+
+        recipients = self.escalate(days=3)
+
+        self.assertEqual(recipients, [])
+
+    def test_next_level_is_told_at_six_days_if_the_supervisor_has_no_email(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        User.objects.filter(pk=boss.pk).update(email='')
+        self.make_late_request()
+
+        recipients = self.escalate(days=6)
+
+        self.assertEqual(recipients, [['director@x.com']])
+
+    def test_deactivated_signer_is_still_escalated(self):
+        # They cannot sign, so the document is stuck until they are replaced
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+        User.objects.filter(pk=self.signer1.pk).update(is_active=False)
+
+        recipients = self.escalate(days=3)
+
+        self.assertEqual(recipients, [['boss@x.com']])
+
+    # When the email cannot be sent
+
+    def test_failed_escalation_is_left_unsent(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+
+        self.escalate_without_mail_server(days=3)
+
+        escalation = SigningEscalation.objects.get()
+        self.assertEqual((escalation.level, escalation.recipient), (1, boss))
+        self.assertIsNone(escalation.sent_at)
+
+    def test_failed_escalation_is_sent_again_by_the_next_run(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        self.make_supervisor('director', boss)
+        self.make_late_request()
+        self.escalate_without_mail_server(days=3)
+
+        recipients = self.escalate(days=4)
+
+        self.assertEqual(recipients, [['boss@x.com']])
+        # On the same record: there is still only one
+        escalation = SigningEscalation.objects.get()
+        self.assertEqual(escalation.sent_at, self.SENT + timedelta(days=4))
+
+    # What a supervisor may open
+
+    def test_supervisor_cannot_view_the_request_before_being_told(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.login(boss)
+
+        response = self.client.get(reverse('signing_detail', args=[signing_request.pk]))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_supervisor_cannot_view_the_request_if_the_email_failed(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.escalate_without_mail_server(days=3)
+        self.login(boss)
+
+        response = self.client.get(reverse('signing_detail', args=[signing_request.pk]))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_told_supervisor_can_view_the_request(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.escalate(days=3)
+        self.login(boss)
+
+        response = self.client.get(reverse('signing_detail', args=[signing_request.pk]))
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_told_supervisor_can_open_the_pdf(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.escalate(days=3)
+        self.login(boss)
+
+        response = self.client.get(reverse('signing_pdf', args=[signing_request.pk]))
+
+        self.assertEqual(self.read_response(response), self.original)
+
+    def test_told_supervisor_cannot_sign_for_the_signer(self):
+        boss = self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.escalate(days=3)
+
+        response = self.sign_as(boss, signing_request)
+
+        self.assertRedirects(
+            response, reverse('signing_detail', args=[signing_request.pk])
+        )
+        self.assertEqual(
+            self.signer_status(signing_request, self.signer1), Signer.Status.PENDING
+        )
+
+    # The admin's list of escalations
+
+    def list_in_admin(self, sent):
+        self.login(self.make_user('admin', superuser=True))
+        response = self.client.get(
+            reverse('admin:filemanager_signingescalation_changelist'), {'sent': sent}
+        )
+        return list(response.context['cl'].queryset)
+
+    def test_admin_lists_failed_escalations_as_not_sent(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+        self.escalate_without_mail_server(days=3)
+
+        listed = self.list_in_admin('no')
+
+        self.assertEqual(listed, [SigningEscalation.objects.get()])
+
+    def test_admin_leaves_out_failed_escalations_once_signed(self):
+        self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.escalate_without_mail_server(days=3)
+        self.sign_as(self.signer1, signing_request)
+
+        listed = self.list_in_admin('no')
+
+        self.assertEqual(listed, [])
+
+    def test_admin_lists_sent_escalations_as_sent(self):
+        self.make_supervisor('boss', self.signer1)
+        self.make_late_request()
+        self.escalate(days=3)
+
+        listed = self.list_in_admin('yes')
+
+        self.assertEqual(listed, [SigningEscalation.objects.get()])
+
+    # An admin replacing a signer
+
+    def replace_signer(self, signing_request, order, user):
+        first, second = signing_request.signers.all()
+        self.login(self.make_user('admin', superuser=True))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(
+                reverse(
+                    'admin:filemanager_signingrequest_change',
+                    args=[signing_request.pk],
+                ),
+                {
+                    'placement_mode': signing_request.placement_mode,
+                    'status': signing_request.status,
+                    'signers-TOTAL_FORMS': 2,
+                    'signers-INITIAL_FORMS': 2,
+                    'signers-0-id': first.pk,
+                    'signers-0-signing_request': signing_request.pk,
+                    'signers-0-user': first.user_id,
+                    'signers-1-id': second.pk,
+                    'signers-1-signing_request': signing_request.pk,
+                    'signers-1-user': second.user_id,
+                    'activities-TOTAL_FORMS': 0,
+                    'activities-INITIAL_FORMS': 0,
+                    # Last, so it takes the place of the one above
+                    f'signers-{order - 1}-user': user.pk,
+                },
+            )
+
+    def test_replacing_the_current_signer_starts_the_wait_over(self):
+        self.make_supervisor('boss', self.signer1)
+        signing_request = self.make_late_request()
+        self.escalate(days=3)
+
+        self.replace_signer(signing_request, order=1, user=self.watcher)
+
+        signer = signing_request.signers.get(signing_order=1)
+        self.assertEqual(signer.user, self.watcher)
+        self.assertGreater(signer.activated_at, self.SENT)
+        self.assertFalse(signer.escalations.exists())
+
+    def test_replacing_the_current_signer_tells_both_people(self):
+        signing_request = self.make_late_request()
+
+        self.replace_signer(signing_request, order=1, user=self.watcher)
+
+        self.assertEqual(
+            [m.to for m in mail.outbox], [['watcher@x.com'], ['signer1@x.com']]
+        )
+
+    def test_replaced_signer_who_left_is_not_told(self):
+        signing_request = self.make_late_request()
+        User.objects.filter(pk=self.signer1.pk).update(is_active=False)
+
+        self.replace_signer(signing_request, order=1, user=self.watcher)
+
+        self.assertEqual([m.to for m in mail.outbox], [['watcher@x.com']])
+
+    def test_replaced_signer_without_an_email_is_not_told(self):
+        signing_request = self.make_late_request()
+        User.objects.filter(pk=self.signer1.pk).update(email='')
+
+        self.replace_signer(signing_request, order=1, user=self.watcher)
+
+        self.assertEqual([m.to for m in mail.outbox], [['watcher@x.com']])
+
+    def test_replacing_a_later_signer_tells_no_one_yet(self):
+        signing_request = self.make_late_request()
+
+        self.replace_signer(signing_request, order=2, user=self.watcher)
+
+        signer = signing_request.signers.get(signing_order=2)
+        self.assertEqual((signer.user, signer.activated_at), (self.watcher, None))
         self.assertEqual(mail.outbox, [])

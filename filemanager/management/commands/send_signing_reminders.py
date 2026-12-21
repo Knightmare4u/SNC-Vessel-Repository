@@ -7,7 +7,8 @@ from filemanager.services import signing as signing_service
 
 class Command(BaseCommand):
     help = (
-        'Email every signer whose turn has waited at least a day. '
+        'Email every signer whose turn has waited at least a day, and tell the '
+        'next person up about those late for another three days. '
         'Run once a day (cron / Task Scheduler).'
     )
 
@@ -18,7 +19,10 @@ class Command(BaseCommand):
             if not signer.user.email:
                 continue
             notifications.notify_signing_reminder(
-                signer, waiting_days=(now - signer.turn_started).days
+                signer, waiting_days=signer.waiting_days(now)
             )
             sent += 1
         self.stdout.write(f'Sent {sent} signing reminder(s).')
+
+        escalated = signing_service.send_escalations(now)
+        self.stdout.write(f'Sent {escalated} signing escalation(s).')

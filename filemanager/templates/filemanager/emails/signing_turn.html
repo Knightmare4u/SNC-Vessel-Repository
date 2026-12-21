@@ -5,10 +5,12 @@
 {% block content %}
 {% if waiting_days %}
 <h1 style="margin: 0 0 8px; font-size: 22px;">Still waiting for your signature</h1>
-<p style="margin: 0 0 20px; color: #6b7787;">Hello {{ recipient_name }}, this document has been waiting for your signature for {{ waiting_days }} day{{ waiting_days|pluralize }}.</p>
+<p style="margin: 0 0 12px; color: #6b7787;">Hello {{ recipient_name }},</p>
+<p style="margin: 0 0 20px; color: #6b7787;">This document has been waiting for your signature for {{ waiting_days }} day{{ waiting_days|pluralize }}.</p>
 {% else %}
 <h1 style="margin: 0 0 8px; font-size: 22px;">Your turn to sign</h1>
-<p style="margin: 0 0 20px; color: #6b7787;">Hello {{ recipient_name }}, {{ sender_name }} has asked you to sign this document.</p>
+<p style="margin: 0 0 12px; color: #6b7787;">Hello {{ recipient_name }},</p>
+<p style="margin: 0 0 20px; color: #6b7787;">{{ sender_name }} has asked you to sign this document.</p>
 {% endif %}
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0">

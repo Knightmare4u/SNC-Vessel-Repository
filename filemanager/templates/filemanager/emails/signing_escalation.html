@@ -1,0 +1,28 @@
+{% extends 'filemanager/emails/base.html' %}
+
+{% block title %}Follow-up required: {{ signer_name }} has not signed {{ filename }}{% endblock %}
+
+{% block content %}
+<h1 style="margin: 0 0 16px; font-size: 22px;">Follow-up required</h1>
+<p style="margin: 0 0 12px;">Dear {{ recipient_name }},</p>
+<p style="margin: 0 0 20px;"><b>{{ signer_name }}</b> has not signed the document below, which is now overdue. {% if signer_active %}Please remind {{ signer_name }} to sign it as soon as possible.{% else %}{{ signer_name }}'s account has been disabled, so please contact the IT department to assign another signer.{% endif %}</p>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border: 1px solid #dfe4ea; border-radius: 9px;">
+    <tr>
+        <td width="35%" style="padding: 12px 16px; color: #6b7787; vertical-align: top;">Document</td>
+        <td style="padding: 12px 16px; word-break: break-all;"><b>{{ filename }}</b></td>
+    </tr>
+    <tr>
+        <td style="padding: 12px 16px; color: #6b7787; border-top: 1px solid #dfe4ea; vertical-align: top;">Waiting for</td>
+        <td style="padding: 12px 16px; border-top: 1px solid #dfe4ea;"><b>{{ signer_name }}</b></td>
+    </tr>
+    <tr>
+        <td style="padding: 12px 16px; color: #6b7787; border-top: 1px solid #dfe4ea; vertical-align: top;">Waiting time</td>
+        <td style="padding: 12px 16px; border-top: 1px solid #dfe4ea;"><b>{{ waiting_days }} days</b></td>
+    </tr>
+</table>
+
+<p style="margin: 20px 0 0; color: #6b7787;">No signature is required from you at this time.</p>
+
+{% include 'filemanager/emails/_button.html' with label='View signing progress' %}
+{% endblock %}

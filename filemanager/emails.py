@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
 def send_email(*, subject, recipients, template, context, background=True):
     """Render <template>.txt and <template>.html and send them. In the background
     by default, so the user does not wait on the mail server; scheduled jobs send
-    one at a time instead, so a batch does not open many connections at once."""
+    one at a time instead, so a batch does not open many connections at once.
+    Returns whether it was sent, or None in the background."""
     message = EmailMultiAlternatives(
         subject, render_to_string(f'{template}.txt', context), to=recipients
     )
@@ -20,8 +21,8 @@ def send_email(*, subject, recipients, template, context, background=True):
     )
     if background:
         _deliver_in_background(message)
-    else:
-        _deliver(message)
+        return None
+    return _deliver(message)
 
 
 def _deliver_in_background(message):
@@ -35,3 +36,5 @@ def _deliver(message):
         message.send()
     except (smtplib.SMTPException, OSError):
         logger.exception("Could not send email to %s", message.to)
+        return False
+    return True

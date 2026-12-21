@@ -1,0 +1,7 @@
+{% autoescape off %}Hello {{ recipient_name }},
+
+{{ filename }} no longer needs your signature. Someone else will sign it instead.
+
+--
+This is an automated message from SNSeaFiles. Please do not reply.
+{% endautoescape %}

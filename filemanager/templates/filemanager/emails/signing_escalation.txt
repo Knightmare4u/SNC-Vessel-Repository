@@ -1,0 +1,16 @@
+{% autoescape off %}Dear {{ recipient_name }},
+
+{{ signer_name }} has not signed the document below, which is now overdue. {% if signer_active %}Please remind {{ signer_name }} to sign it as soon as possible.{% else %}{{ signer_name }}'s account has been disabled, so please contact the IT department to assign another signer.{% endif %}
+
+Document: {{ filename }}
+Waiting for: {{ signer_name }}
+Waiting time: {{ waiting_days }} days
+
+No signature is required from you at this time.
+
+View signing progress:
+{{ url }}
+
+--
+This is an automated message from SNSeaFiles. Please do not reply.
+{% endautoescape %}

@@ -1139,8 +1139,8 @@ def file_preview(request, file_uuid):
 
 
 def get_visible_request(user, pk):
-    """The request if the user created it, signs it or is notified of it; 404
-    otherwise, so other users cannot tell whether it exists."""
+    """The request if the user created it, signs it, is notified of it or was told
+    it is late; 404 otherwise, so other users cannot tell whether it exists."""
     return get_object_or_404(signing_service.visible_requests(user), pk=pk)
 
 

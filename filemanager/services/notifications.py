@@ -37,6 +37,22 @@ def notify_signing_turn(signer):
     )
 
 
+def notify_signer_replaced(signing_request, replaced_signer):
+    """Tell the user whose turn it was that they no longer have to sign. Without a
+    link, as the request is no longer theirs to open."""
+    if not (replaced_signer.is_active and replaced_signer.email):
+        return
+    send_email(
+        subject=f'[SNSeaFiles] You no longer need to sign: {signing_request.filename}',
+        recipients=[replaced_signer.email],
+        template='filemanager/emails/signing_replaced',
+        context={
+            'recipient_name': display_name(replaced_signer),
+            'filename': signing_request.filename,
+        },
+    )
+
+
 def notify_signing_reminder(signer, waiting_days):
     """Remind a signer whose turn has been waiting. Same email as their turn
     notice, saying how long it has waited. Sent right away (scheduled job)."""
@@ -50,6 +66,30 @@ def notify_signing_reminder(signer, waiting_days):
         recipients=[signer.user.email],
         template='filemanager/emails/signing_turn',
         context={**_signing_turn_context(signer), 'waiting_days': waiting_days},
+        background=False,
+    )
+
+
+def notify_signing_escalation(signer, recipient, waiting_days):
+    """Tell recipient that the signer is late. Sent right away (scheduled job);
+    returns whether it was."""
+    signing_request = signer.signing_request
+    signer_name = display_name(signer.user)
+    return send_email(
+        subject=(
+            f'[SNSeaFiles] Follow-up required: {signer_name} has not signed '
+            f'{signing_request.filename}'
+        ),
+        recipients=[recipient.email],
+        template='filemanager/emails/signing_escalation',
+        context={
+            'recipient_name': display_name(recipient),
+            'signer_name': signer_name,
+            'signer_active': signer.user.is_active,
+            'filename': signing_request.filename,
+            'waiting_days': waiting_days,
+            'url': _absolute_url(reverse('signing_detail', args=[signing_request.pk])),
+        },
         background=False,
     )
 
