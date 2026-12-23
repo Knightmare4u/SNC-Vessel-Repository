@@ -511,7 +511,7 @@
     font-size: 0.8rem;
 }
 
-/* A signature button and its + side by side, as one control on its own row */
+/* A signature or date button and its + side by side, as one control on its own row */
 .sg-split {
     display: flex;
     flex: 1 1 100%;
@@ -529,7 +529,7 @@
     font-weight: 700;
 }
 
-/* The open list of a signer's signature boxes, under the button */
+/* The open list of a signer's signature or date boxes, under the button */
 .sg-place-boxes {
     flex: 1 1 100%;
     border: 1px solid #dfe4ea;

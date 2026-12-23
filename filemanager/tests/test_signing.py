@@ -13,6 +13,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.core.management import call_command
 from django.test import override_settings
 from django.urls import reverse
+from django.utils.timezone import localtime
 from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
 
@@ -602,19 +603,43 @@ class SigningTests(StorageTestCase):
         pages = PdfReader(io.BytesIO(self.read('A/doc.pdf'))).pages
         self.assertEqual([len(page.images) for page in pages], [1, 1])
 
-    def test_date_and_comment_boxes_are_one_per_signer(self):
+    def test_signer_can_date_in_several_places(self):
+        self.overwrite('A/doc.pdf', make_pdf(pages=2))
         self.create_request(placement_mode='manual', signers=[self.signer1])
         signing_request = SigningRequest.objects.get()
         signer1 = signing_request.signers.get()
-        for field_type in ('date', 'comment'):
-            with self.subTest(field_type=field_type):
-                box = self.signature_box(signer1, field_type=field_type, y=0.1)
-                with self.assertRaisesMessage(
-                    ValidationError, 'Invalid signature box.'
-                ):
-                    signing_service.save_fields(
-                        signing_request, [self.signature_box(signer1), box, box]
-                    )
+        self.place_and_send(
+            signing_request,
+            [
+                self.signature_box(signer1),
+                self.signature_box(signer1, field_type='date', y=0.1),
+                self.signature_box(signer1, field_type='date', page=2, y=0.1),
+            ],
+        )
+
+        self.sign_as(self.signer1, signing_request)
+
+        signing_request.refresh_from_db()
+        self.assertEqual(signing_request.status, SigningRequest.Status.COMPLETED)
+        # The signing date is printed in both boxes
+        signer1.refresh_from_db()
+        date = localtime(signer1.signed_at).strftime('%Y-%m-%d')
+        pages = PdfReader(io.BytesIO(self.read('A/doc.pdf'))).pages
+        self.assertIn(date, pages[0].extract_text())
+        self.assertIn(date, pages[1].extract_text())
+
+    def test_comment_box_is_one_per_signer(self):
+        self.create_request(placement_mode='manual', signers=[self.signer1])
+        signing_request = SigningRequest.objects.get()
+        signer1 = signing_request.signers.get()
+        box = self.signature_box(signer1, field_type='comment', y=0.1)
+
+        with self.assertRaisesMessage(ValidationError, 'Invalid signature box.'):
+            signing_service.save_fields(
+                signing_request, [self.signature_box(signer1), box, box]
+            )
+
+        self.assertFalse(signer1.fields.exists())
 
     def test_box_outside_the_page_is_rejected(self):
         self.create_request(placement_mode='manual', signers=[self.signer1])

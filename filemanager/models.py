@@ -379,11 +379,11 @@ class SigningField(models.Model):
 
     class Meta:
         constraints = [
-            # A signer may sign in several places; their other boxes are one each
+            # A signer may sign and date in several places but has one comment box
             models.UniqueConstraint(
                 fields=['signer', 'field_type'],
-                condition=~models.Q(field_type='signature'),
-                name='unique_signer_field_type_except_signature',
+                condition=models.Q(field_type='comment'),
+                name='unique_signer_comment_box',
             ),
         ]
 

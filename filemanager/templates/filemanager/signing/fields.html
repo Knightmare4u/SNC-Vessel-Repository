@@ -12,7 +12,7 @@
     <aside class="card sg-place-side">
         <h2>Place signatures</h2>
         <p class="sg-muted">{{ signing_request.filename }}</p>
-        <p class="sg-mt">Drag each box to where that person signs; drag the corner to resize. Press + to have someone sign in more than one place. Date and comment boxes are optional.</p>
+        <p class="sg-mt">Drag each box to where that person signs; drag the corner to resize. Press + to have someone sign or date in more than one place. Date and comment boxes are optional.</p>
 
         {% for error in form.non_field_errors %}<div class="alert alert-error sg-mt">{{ error }}</div>{% endfor %}
         {% for error in form.boxes.errors %}<div class="alert alert-error sg-mt">{{ error }}</div>{% endfor %}
@@ -132,8 +132,8 @@ function addBox(signerId, type, place) {
     return box;
 }
 
-// New boxes go in the middle of the page currently in view. Another signature box
-// for the same person goes below theirs already there, not on top of them.
+// New boxes go in the middle of the page currently in view. Another signature or
+// date box for the same person goes below theirs already there, not on top of them.
 function placeInView(type, signerId) {
     const middle = window.innerHeight / 2;
     const pageEl = pageEls.find((el) => el.getBoundingClientRect().bottom > middle) || pageEls[0];
@@ -147,8 +147,9 @@ function placeInView(type, signerId) {
 // ---- Sidebar ---------------------------------------------------------------
 // The card last clicked is highlighted: a signer's id, or SHARED
 let selectedId = null;
-// Signers whose list of signature boxes is open
+// Lists of boxes that are open, one per signer and type
 const expanded = new Set();
+const listKey = (signerId, type) => `${signerId}:${type}`;
 
 function sidebarButton(text, data) {
     const button = document.createElement('button');
@@ -159,22 +160,22 @@ function sidebarButton(text, data) {
     return button;
 }
 
-// A signer may sign in several places. With no box, the button adds the first.
-// With one, it goes to it as the other buttons do, and + adds another. With
-// more, ▾ opens the list of them, each one a click away.
-function signatureButtons(signerId) {
-    const boxes = boxesOf(signerId, 'signature');
-    if (!boxes.length) return [sidebarButton(buttonText('signature', null), { type: 'signature' })];
+// A signer may sign or date in several places (type 'signature' or 'date'). With
+// no box, the button adds the first. With one, it goes to it as the other buttons
+// do, and + adds another. With more, ▾ opens the list of them, each one a click away.
+function severalBoxButtons(signerId, type) {
+    const boxes = boxesOf(signerId, type);
+    if (!boxes.length) return [sidebarButton(buttonText(type, null), { type })];
 
     const many = boxes.length > 1;
-    const open = many && expanded.has(signerId);
+    const open = many && expanded.has(listKey(signerId, type));
     const main = many
-        ? sidebarButton(`${ICONS.signature} ${LABELS.signature}: ${boxes.length} boxes ${open ? '▴' : '▾'}`, { toggle: '' })
-        : sidebarButton(buttonText('signature', boxes[0]), { goto: boxes[0].dataset.id });
+        ? sidebarButton(`${ICONS[type]} ${LABELS[type]}: ${boxes.length} boxes ${open ? '▴' : '▾'}`, { toggle: type })
+        : sidebarButton(buttonText(type, boxes[0]), { goto: boxes[0].dataset.id });
     if (many) main.setAttribute('aria-expanded', String(open));
-    const add = sidebarButton('+', { add: 'signature' });
-    add.title = 'Add another signature box';
-    add.setAttribute('aria-label', 'Add another signature box');
+    const add = sidebarButton('+', { add: type });
+    add.title = `Add another ${LABELS[type].toLowerCase()} box`;
+    add.setAttribute('aria-label', add.title);
     const split = document.createElement('div');
     split.className = 'sg-split';
     split.append(main, add);
@@ -216,20 +217,14 @@ function renderSidebar() {
         row.querySelector('.sg-place-order').textContent = signer.order;
         row.querySelector('.sg-place-name').textContent = signer.name;
         const actions = row.querySelector('.sg-place-actions');
-        actions.append(...signatureButtons(signer.id));
-        ['date', 'comment'].forEach((type) => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'btn btn-outline btn-sm';
-            button.dataset.type = type;
-            const box = findBox(signer.id, type);
-            button.textContent = buttonText(type, box);
-            if (type === 'comment' && shared && !box) {
-                button.disabled = true;
-                button.title = 'Remove the shared comments box to use this';
-            }
-            actions.appendChild(button);
-        });
+        actions.append(...severalBoxButtons(signer.id, 'signature'), ...severalBoxButtons(signer.id, 'date'));
+        const comment = findBox(signer.id, 'comment');
+        const commentButton = sidebarButton(buttonText('comment', comment), { type: 'comment' });
+        if (shared && !comment) {
+            commentButton.disabled = true;
+            commentButton.title = 'Remove the shared comments box to use this';
+        }
+        actions.appendChild(commentButton);
         listEl.appendChild(row);
     });
 
@@ -254,20 +249,21 @@ listEl.addEventListener('click', (event) => {
     selectedId = Number(row.dataset.signer);
     const button = event.target.closest('button');
     if (button && !button.disabled) {
-        const { type, add, goto, remove } = button.dataset;
+        const { type, add, goto, remove, toggle } = button.dataset;
         if (type) {
             showBox(findBox(selectedId, type) || addBox(selectedId, type, placeInView(type, selectedId)));
         } else if (add) {
             showBox(addBox(selectedId, add, placeInView(add, selectedId)));
             // There are now at least two: open their list so the new one shows in it
-            expanded.add(selectedId);
+            expanded.add(listKey(selectedId, add));
         } else if (goto) {
             showBox(boxById(goto));
         } else if (remove) {
             boxById(remove).remove();
-        } else if ('toggle' in button.dataset) {
-            if (expanded.has(selectedId)) expanded.delete(selectedId);
-            else expanded.add(selectedId);
+        } else if (toggle) {
+            const key = listKey(selectedId, toggle);
+            if (expanded.has(key)) expanded.delete(key);
+            else expanded.add(key);
         }
     }
     renderSidebar();
